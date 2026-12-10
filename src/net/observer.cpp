@@ -442,8 +442,8 @@ private:
             && plain[5] == 0x19 && Frame::HasInnerDf19())
         {
             // The greeting token rides under DF 19 with the per profile key and
-            // the same length after the rewrite, so the third header byte and
-            // the padding are kept and only the cipher is built again.
+            // the same length after the rewrite. The header is only DF 19 and
+            // the padding is rebuilt, every size stays the same.
             const std::lock_guard<std::recursive_mutex> hold(g_reportLock);
             const Frame::DecodedInner inner =
                 Frame::DecodeEnvelope(plain.data() + 4, plain.size() - 4);
@@ -453,7 +453,7 @@ private:
                 originalWire.assign(data, data + size);
 
                 const std::size_t cipherSize = Crypto::PaddedSize(token.size());
-                const std::size_t envelopeSize = 3 + cipherSize;
+                const std::size_t envelopeSize = 2 + cipherSize;
                 const std::size_t newPlainSize = 4 + envelopeSize;
                 const std::size_t outerCipher = Crypto::PaddedSize(newPlainSize);
                 if (newPlainSize != plain.size() || outerCipher != outer.cipherSize)
@@ -464,15 +464,15 @@ private:
                 else
                 {
                     std::vector<std::uint8_t> envelope(envelopeSize, 0);
-                    std::memcpy(envelope.data(), plain.data() + 4, 3);
-                    std::memcpy(envelope.data() + 3, token.data(), token.size());
+                    std::memcpy(envelope.data(), plain.data() + 4, 2);
+                    std::memcpy(envelope.data() + 2, token.data(), token.size());
                     const std::size_t innerPad = cipherSize - token.size();
                     for (std::size_t i = 0; i < innerPad; ++i)
-                        envelope[3 + token.size() + i] = static_cast<std::uint8_t>(innerPad);
+                        envelope[2 + token.size() + i] = static_cast<std::uint8_t>(innerPad);
                     const Frame::InnerKey& innerKey = Frame::InnerDf19();
                     const Crypto::Aes innerAes(innerKey.key, 16);
-                    Crypto::EncryptCbc(innerAes, innerKey.iv, envelope.data() + 3,
-                                       cipherSize, envelope.data() + 3);
+                    Crypto::EncryptCbc(innerAes, innerKey.iv, envelope.data() + 2,
+                                       cipherSize, envelope.data() + 2);
 
                     std::vector<std::uint8_t> rebuilt(outerCipher, 0);
                     std::memcpy(rebuilt.data(), plain.data(), 4);

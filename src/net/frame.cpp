@@ -151,9 +151,11 @@ DecodedInner DecodeEnvelope(const std::uint8_t* envelope, std::size_t size)
         }
     }
 
-    if (subtype == 0x19 && HasInnerDf19() && size >= 3 && (size - 3) % 16 == 0)
+    // The greeting header is two bytes, DF 19, and the cipher follows at once.
+    // A 50 byte token pads to 64, so the whole record is 66 bytes on the wire.
+    if (subtype == 0x19 && HasInnerDf19() && size >= 2 && (size - 2) % 16 == 0)
     {
-        if (TryDecrypt(g_inner19, envelope + 3, size - 3, result.payload))
+        if (TryDecrypt(g_inner19, envelope + 2, size - 2, result.payload))
         {
             result.decrypted = true;
             return result;
