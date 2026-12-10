@@ -329,6 +329,9 @@ void LoadInnerDf19(const char* dllDirectory)
         }
         return;
     }
+
+    Core::Console::Log("[df19] no df19.ini next to the DLL or the game executable;"
+                       " DF 19 stays encrypted and the greeting hwid is not replaced");
 }
 
 std::string ModuleDirectory(HMODULE module)
