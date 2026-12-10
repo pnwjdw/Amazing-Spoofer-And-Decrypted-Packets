@@ -36,8 +36,9 @@ bool Rewrite(std::vector<std::uint8_t>& payload);
 
 // The greeting leaves before the identity packets and carries a 50 byte token
 // under the DF 19 profile key. It starts with eight bytes, then the same
-// 40 character lower case hardware id as the 0x04 field at offset 8, then
-// 0x5B and a counter of at most 0x10. Only the id is replaced, so the token
+// 40 character lower case hardware id as the 0x04 field at offset 8, then two
+// raw marker bytes: the first sits between 0x55 and 0x65 depending on the
+// build, the second is at most 0x10. Only the id is replaced, so the token
 // keeps its length and the frame keeps its size.
 bool RewriteDf19Token(std::vector<std::uint8_t>& token);
 

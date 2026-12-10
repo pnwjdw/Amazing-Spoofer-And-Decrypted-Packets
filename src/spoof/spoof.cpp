@@ -2049,7 +2049,12 @@ bool Rewrite(std::vector<std::uint8_t>& payload)
 bool RewriteDf19Token(std::vector<std::uint8_t>& token)
 {
     const std::lock_guard<std::mutex> hold(g_lock);
-    if (!g_initialized || token.size() != 50 || token[48] != 0x5B || token[49] > 0x10)
+    // The token ends with two raw marker bytes. The first one moves between
+    // builds (0x5B in the reference capture, 0x5E on the live client of the
+    // 08.12 dump), the second stays small, so a window plus the forty hex
+    // characters in front identify it without pinning one build.
+    const bool marked = token.size() == 50 && token[48] >= 0x55 && token[48] <= 0x65;
+    if (!g_initialized || !marked || token[49] > 0x10)
         return false;
 
     const auto isHex = [](std::uint8_t value)
@@ -2072,7 +2077,8 @@ bool RewriteDf19Token(std::vector<std::uint8_t>& token)
         return false;
 
     const std::string before(reinterpret_cast<const char*>(token.data()), token.size());
-    Core::Console::Log("[SEND ORIGINAL] greeting token, 50 bytes, hardware id at offset 8");
+    Core::Console::Log("[SEND ORIGINAL] greeting token, 50 bytes, hardware id at offset 8,"
+                       " markers %02X %02X", token[48], token[49]);
     Core::Console::Log("[SEND ORIGINAL]    hex   : %s", HexOf(before).c_str());
     Core::Console::Log("[SEND ORIGINAL]    ascii : %s", AsciiOf(before).c_str());
 
