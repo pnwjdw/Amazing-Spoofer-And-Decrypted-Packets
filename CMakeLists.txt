@@ -13,6 +13,7 @@ add_library(amazing_rp_logger SHARED
     src/crypto/sha1.cpp
     src/crypto/sha256.cpp
     src/net/session.cpp
+    src/net/candidates.cpp
     src/net/frame.cpp
     src/net/msgpack.cpp
     src/net/observer.cpp

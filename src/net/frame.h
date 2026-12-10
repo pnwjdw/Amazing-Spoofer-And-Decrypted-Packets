@@ -44,6 +44,7 @@ struct InnerKey
 };
 
 const InnerKey& InnerDf4E();
+const InnerKey& InnerDf19();
 void SetInnerDf19(const std::uint8_t key[16], const std::uint8_t iv[16]);
 bool HasInnerDf19();
 

@@ -438,6 +438,78 @@ private:
         // internal packet buffer exactly. Only DF 4E is rebuilt: its static
         // key is the one used to wrap it again.
         std::vector<std::uint8_t> originalWire;
+        if (Spoof::Enabled() && plain.size() >= 7 && plain[4] == Frame::kEnvelopeId
+            && plain[5] == 0x19 && Frame::HasInnerDf19())
+        {
+            // The greeting token rides under DF 19 with the per profile key and
+            // the same length after the rewrite, so the third header byte and
+            // the padding are kept and only the cipher is built again.
+            const std::lock_guard<std::recursive_mutex> hold(g_reportLock);
+            const Frame::DecodedInner inner =
+                Frame::DecodeEnvelope(plain.data() + 4, plain.size() - 4);
+            std::vector<std::uint8_t> token = inner.payload;
+            if (inner.decrypted && Spoof::RewriteDf19Token(token))
+            {
+                originalWire.assign(data, data + size);
+
+                const std::size_t cipherSize = Crypto::PaddedSize(token.size());
+                const std::size_t envelopeSize = 3 + cipherSize;
+                const std::size_t newPlainSize = 4 + envelopeSize;
+                const std::size_t outerCipher = Crypto::PaddedSize(newPlainSize);
+                if (newPlainSize != plain.size() || outerCipher != outer.cipherSize)
+                {
+                    Core::Console::Log("[spoof] token size would change (%zu -> %zu bytes),"
+                                       " original kept", plain.size(), newPlainSize);
+                }
+                else
+                {
+                    std::vector<std::uint8_t> envelope(envelopeSize, 0);
+                    std::memcpy(envelope.data(), plain.data() + 4, 3);
+                    std::memcpy(envelope.data() + 3, token.data(), token.size());
+                    const std::size_t innerPad = cipherSize - token.size();
+                    for (std::size_t i = 0; i < innerPad; ++i)
+                        envelope[3 + token.size() + i] = static_cast<std::uint8_t>(innerPad);
+                    const Frame::InnerKey& innerKey = Frame::InnerDf19();
+                    const Crypto::Aes innerAes(innerKey.key, 16);
+                    Crypto::EncryptCbc(innerAes, innerKey.iv, envelope.data() + 3,
+                                       cipherSize, envelope.data() + 3);
+
+                    std::vector<std::uint8_t> rebuilt(outerCipher, 0);
+                    std::memcpy(rebuilt.data(), plain.data(), 4);
+                    std::memcpy(rebuilt.data() + 4, envelope.data(), envelopeSize);
+                    const std::size_t outerPad = outerCipher - newPlainSize;
+                    for (std::size_t i = 0; i < outerPad; ++i)
+                        rebuilt[newPlainSize + i] = static_cast<std::uint8_t>(outerPad);
+
+                    const std::uint8_t rawNonce[4] = {
+                        static_cast<std::uint8_t>(nonce),
+                        static_cast<std::uint8_t>(nonce >> 8),
+                        static_cast<std::uint8_t>(nonce >> 16),
+                        static_cast<std::uint8_t>(nonce >> 24),
+                    };
+                    std::uint8_t derived[32];
+                    Crypto::HmacSha256(key, 16, rawNonce, sizeof(rawNonce), derived);
+                    std::uint8_t freshIv[16];
+                    Spoof::RandomBytes(freshIv, sizeof(freshIv));
+
+                    auto* writable = const_cast<std::uint8_t*>(data);
+                    std::memcpy(writable + 2, freshIv, sizeof(freshIv));
+                    const Crypto::Aes outerAes(derived, 32);
+                    Crypto::EncryptCbc(outerAes, freshIv, rebuilt.data(), rebuilt.size(),
+                                       writable + 18);
+
+                    plain.assign(rebuilt.begin(), rebuilt.begin() + newPlainSize);
+
+                    Core::Console::Log("[SEND ORIGINAL] wire %zu bytes (tail %zu): %s", size,
+                                       outer.tailSize,
+                                       ToHex(originalWire.data(), size, kWireHexLimit).c_str());
+                    Core::Console::Log("[SEND REPLACEMENT] wire %zu bytes, fresh IV, nonce %u:"
+                                       " %s", size, nonce,
+                                       ToHex(data, size, kWireHexLimit).c_str());
+                }
+            }
+        }
+
         if (Spoof::Enabled() && plain.size() > 29 && plain[4] == Frame::kEnvelopeId
             && plain[5] == 0x4E)
         {

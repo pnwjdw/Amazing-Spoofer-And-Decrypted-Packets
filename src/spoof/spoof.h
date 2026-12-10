@@ -34,6 +34,13 @@ unsigned Regenerations();
 // original and the replacement are printed to the console.
 bool Rewrite(std::vector<std::uint8_t>& payload);
 
+// The greeting leaves before the identity packets and carries a 50 byte token
+// under the DF 19 profile key. It starts with eight bytes, then the same
+// 40 character lower case hardware id as the 0x04 field at offset 8, then
+// 0x5B and a counter of at most 0x10. Only the id is replaced, so the token
+// keeps its length and the frame keeps its size.
+bool RewriteDf19Token(std::vector<std::uint8_t>& token);
+
 // Random bytes for the fresh outer IV, same generator as the values.
 void RandomBytes(std::uint8_t* out, std::size_t size);
 

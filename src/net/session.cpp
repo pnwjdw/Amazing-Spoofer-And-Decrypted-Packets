@@ -11,33 +11,10 @@
 #include "core/pattern.h"
 #include "crypto/aes.h"
 #include "crypto/sha256.h"
+#include "net/candidates.h"
 
 namespace Net::Session {
 namespace {
-
-// The lazy init stub of every magic static in aggmain.asi: SEH frame
-// teardown, a "cmp [guard], -1" check and the constructor call on the fixed
-// object address. The stub shape is identical for every magic static of the
-// image, so the matches include all of them and the surrounding scanning
-// below is harmless. Both absolute addresses are extracted read only, the
-// getter itself is never invoked.
-constexpr char kGetterPattern[] =
-    "8B 4D ?? 64 89 0D 00 00 00 00 59 8B E5 5D C3 "
-    "68 ?? ?? ?? ?? E8 ?? ?? ?? ?? 83 C4 04 "
-    "83 3D ?? ?? ?? ?? FF 75 ?? "
-    "B9 ?? ?? ?? ?? "
-    "C7 45 FC 00 00 00 00 "
-    "E8 ?? ?? ?? ?? "
-    "68 ?? ?? ?? ?? "
-    "E8 ?? ?? ?? ?? "
-    "68 ?? ?? ?? ?? "
-    "E8 ?? ?? ?? ?? "
-    "83 C4 08";
-
-// Offsets inside the pattern match: the guard operand of
-// "83 3D <abs32> FF 75" and the object operand of "B9 <imm32>".
-constexpr std::size_t kGuardOperand = 30;
-constexpr std::size_t kObjectOperand = 38;
 
 // The singleton is a static .data object, so its direct fields are covered
 // by the inline window. Buffers reachable through pointer members (the
@@ -49,28 +26,17 @@ constexpr std::uint32_t kMaxPlausibleSequence = 0x02000000;
 
 // The session key is a plain 16 byte AES-128 key inside the object. Its
 // position is fixed by the class layout: right after the CEF/sigslot state
-// and in front of the "key ready" byte. The static initialiser leaves the
-// field alone, only the key rotation writes it, so it holds random bytes
-// from the first derivation on.
+// and in front of the "key ready" byte. A rebuild may move it, so the offset
+// is only the preferred probe; the full object scan below finds it wherever
+// it went and the lock remembers the real offset.
 constexpr std::size_t kKeyOffset = 0xF6;
 
-// The byte right behind the key. The constructor clears it, the rotation
-// sets it to 1 while a key is in use, and the 25 s expiry timer keys off it
-// ("cmp byte [obj+0x106], 0" / "cmp ticks - [obj+0x108], 0x61A8"). It is a
-// free, very selective discriminator against the other magic statics.
-constexpr std::size_t kReadyOffset = 0x106;
+// Distances behind the key that belong to the same layout: the ready byte and
+// the rekey stamp. Both are derived from the offset that actually worked, so
+// they follow the key when a rebuild shifts the class.
+constexpr std::size_t kReadyDelta = 0x10;
+constexpr std::size_t kTickDelta = 0x12;
 constexpr std::uint8_t kReadyValue = 1;
-
-// The stamp the same expiry check compares against the current tick. Kept
-// read only, purely for the status monitor.
-constexpr std::size_t kTickOffset = 0x108;
-
-// Cheap read only fingerprint of the class, used to keep the key field probe
-// away from the other magic statics of the image: float 1.0 in front, the
-// two sigslot size constants behind it. Full match still requires a frame.
-constexpr std::uint32_t kClassLead = 0x3F800000;
-constexpr std::uint32_t kClassSpan = 7;
-constexpr std::uint32_t kClassCount = 8;
 
 struct Candidate
 {
@@ -79,11 +45,10 @@ struct Candidate
     std::size_t offset;
 };
 
-struct CandidateObject
-{
-    std::uintptr_t object;
-    std::uintptr_t guard; // init marker, not a pointer
-};
+// Address plus optional init marker. The marker is not a pointer: it is -1
+// while the constructor runs. Zero means "not known", which the shape and
+// data scans cannot provide and which simply skips the live check.
+using CandidateObject = Candidates::Object;
 
 CRITICAL_SECTION g_lock; // guards everything below
 bool g_lockReady = false;
@@ -94,6 +59,7 @@ bool g_hasLastFrame = false;
 
 std::uint8_t g_key[16] = {};
 std::uintptr_t g_keyBase = 0;
+std::uintptr_t g_object = 0;
 std::size_t g_offset = 0;
 bool g_locked = false;
 unsigned g_scans = 0;
@@ -129,18 +95,12 @@ std::uint32_t GuardValue(std::uintptr_t guard)
 
 bool LiveObject(const CandidateObject& entry)
 {
-    return GuardValue(entry.guard) != 0xFFFFFFFF;
+    return entry.guard == 0 || GuardValue(entry.guard) != 0xFFFFFFFF;
 }
 
 bool ClassShaped(const CandidateObject& entry)
 {
-    std::uint32_t lead = 0;
-    std::uint32_t span = 0;
-    std::uint32_t count = 0;
-    return Core::Pattern::ReadBytes(entry.object, &lead, sizeof(lead))
-        && Core::Pattern::ReadBytes(entry.object + 0x18, &span, sizeof(span))
-        && Core::Pattern::ReadBytes(entry.object + 0x1C, &count, sizeof(count))
-        && lead == kClassLead && span == kClassSpan && count == kClassCount;
+    return Candidates::Shaped(entry.object, Core::Pattern::ReadBytes);
 }
 
 // A generated AES-128 key never repeats a byte often. Requiring a decent
@@ -163,10 +123,10 @@ bool KeyPlausible(const std::uint8_t key[16])
     return distinct >= kMinDistinctKeyBytes;
 }
 
-bool KeyReady(const CandidateObject& entry)
+bool KeyReady(const CandidateObject& entry, std::size_t keyOffset = kKeyOffset)
 {
     std::uint8_t ready = 0;
-    return Core::Pattern::ReadBytes(entry.object + kReadyOffset, &ready, sizeof(ready))
+    return Core::Pattern::ReadBytes(entry.object + keyOffset + kReadyDelta, &ready, sizeof(ready))
         && ready == kReadyValue;
 }
 
@@ -256,15 +216,16 @@ bool OutgoingMatches(const std::uint8_t key[16], const std::uint8_t* iv,
     return false;
 }
 
-// Calibration from an outgoing frame: the key field of every shaped, ready
-// object is tried against the frame. This is what lets the logger lock in a
-// session where the client only sends and the server stays quiet.
+// Calibration from an outgoing frame: every object with a key-shaped field is
+// tried against the frame. This is what lets the logger lock in a session
+// where the client only sends and the server stays quiet. The class shape is
+// not required here, so a rebuild that moves the members cannot starve it.
 void ScanOutgoing(const std::uint8_t* iv, const std::uint8_t* cipher,
                   std::uint32_t& matched)
 {
     for (const CandidateObject& entry : g_objects)
     {
-        if (!LiveObject(entry) || !ClassShaped(entry) || !KeyReady(entry))
+        if (!LiveObject(entry))
             continue;
         std::uint8_t key[16];
         if (!Core::Pattern::ReadBytes(entry.object + kKeyOffset, key, sizeof(key))
@@ -275,15 +236,16 @@ void ScanOutgoing(const std::uint8_t* iv, const std::uint8_t* cipher,
     }
 }
 
-// Primary probe: the fixed key field of every class shaped object. Normally
-// exactly one object is the live singleton, so this locks on the first frame
-// without touching the rest of the layout. The ready byte and the byte
-// distribution reject impostors before a single AES block is computed.
+// Primary probe: the preferred key field of every object. Normally exactly
+// one object is the live singleton, so this locks on the first frame without
+// touching the rest of the layout. Byte distribution rejects impostors before
+// a single AES block is computed; the shape and ready byte only rank, they no
+// longer gate, because both move when the class layout grows.
 void ScanKeyField(const std::uint8_t* iv, const std::uint8_t* cipher)
 {
     for (const CandidateObject& entry : g_objects)
     {
-        if (!LiveObject(entry) || !ClassShaped(entry) || !KeyReady(entry))
+        if (!LiveObject(entry))
             continue;
         std::uint8_t key[16];
         if (!Core::Pattern::ReadBytes(entry.object + kKeyOffset, key, sizeof(key))
@@ -295,17 +257,49 @@ void ScanKeyField(const std::uint8_t* iv, const std::uint8_t* cipher)
 }
 
 // The object itself is a plain static, so every 16 byte window up to
-// kScanRange is a candidate. This covers an inline key at any layout depth.
+// kScanRange is a candidate. This covers an inline key at whatever depth a
+// rebuild moved it to. To keep a fallback cheap on images where the class
+// fingerprint is common, an object is only walked when some 16 byte block in
+// its head already looks like a key; class shaped objects go first.
+bool HasKeyBlock(const CandidateObject& entry)
+{
+    std::uint8_t head[0x200];
+    if (!Core::Pattern::ReadBytes(entry.object, head, sizeof(head)))
+        return false;
+    for (std::size_t at = 0x20; at + 16 <= sizeof(head); ++at)
+    {
+        std::uint8_t key[16];
+        std::memcpy(key, head + at, sizeof(key));
+        if (KeyPlausible(key))
+            return true;
+    }
+    return false;
+}
+
 void ScanInline(const std::uint8_t* iv, const std::uint8_t* cipher)
 {
-    for (const CandidateObject& entry : g_objects)
+    std::vector<std::uint8_t> window(kScanRange + 16);
+    for (int pass = 0; pass < 2 && g_candidates.empty(); ++pass)
     {
-        if (!LiveObject(entry))
-            continue;
-        for (std::size_t offset = 0; offset < kScanRange; ++offset)
+        for (const CandidateObject& entry : g_objects)
         {
-            if (WindowMatches(entry.object, offset, iv, cipher))
-                g_candidates.push_back({entry.object, entry.object, offset});
+            if (!LiveObject(entry) || ClassShaped(entry) != (pass == 0))
+                continue;
+            if (!HasKeyBlock(entry))
+                continue;
+
+            std::size_t span = window.size();
+            if (!Core::Pattern::ReadBytes(entry.object, window.data(), span))
+            {
+                span = 0x100;
+                if (!Core::Pattern::ReadBytes(entry.object, window.data(), span))
+                    continue;
+            }
+            for (std::size_t offset = 0; offset + 16 <= span; ++offset)
+            {
+                if (KeyMatches(window.data() + offset, iv, cipher))
+                    g_candidates.push_back({entry.object, entry.object, offset});
+            }
         }
     }
 }
@@ -411,6 +405,7 @@ bool Lock(const Candidate& found, bool incoming, std::uint32_t nonce)
         || !KeyPlausible(g_key))
         return false;
     g_keyBase = found.base;
+    g_object = found.object;
     g_offset = found.offset;
     g_locked = true;
     g_candidates.clear();
@@ -430,19 +425,23 @@ bool Lock(const Candidate& found, bool incoming, std::uint32_t nonce)
     return true;
 }
 
-// Picks up an in place rotation of the key field. Incoming frames can prove
-// the fresh bytes cryptographically; an outgoing frame is encrypted with a
-// derived key, so there the ready flag of the rotation path is the gate.
-void RefreshLocked(const std::uint8_t* iv, const std::uint8_t* cipher, bool incoming)
+// Picks up an in place rotation of the key field, at whatever offset the
+// lock settled on. Incoming frames prove the fresh bytes cryptographically.
+// An outgoing frame is encrypted with a derived AES-256 over a nonce, so a
+// fresh field is accepted only when it decrypts the very frame being handled;
+// the ready byte alone is not trusted, because it may sit somewhere else
+// after a rebuild.
+void RefreshLocked(const std::uint8_t* iv, const std::uint8_t* cipher, bool incoming,
+                   std::uint32_t& nonce)
 {
-    if (g_keyBase == 0 || g_offset != kKeyOffset)
+    if (g_keyBase == 0 || g_keyBase != g_object)
         return;
 
     // Frames are exactly the moments the stamp can be compared, so note every
-    // change here. The value speaks only for the fixed field of the locked
-    // object, same as RekeyTickAge.
+    // change here. The value speaks only for the locked field, same as
+    // RekeyTickAge.
     std::uint32_t stamp = 0;
-    if (Core::Pattern::ReadBytes(g_keyBase + kTickOffset, &stamp, sizeof(stamp)))
+    if (Core::Pattern::ReadBytes(g_keyBase + g_offset + kTickDelta, &stamp, sizeof(stamp)))
     {
         if (g_stampKnown && stamp != g_stamp)
             ++g_stampChanges;
@@ -451,7 +450,7 @@ void RefreshLocked(const std::uint8_t* iv, const std::uint8_t* cipher, bool inco
     }
 
     std::uint8_t fresh[16];
-    if (!Core::Pattern::ReadBytes(g_keyBase + kKeyOffset, fresh, sizeof(fresh))
+    if (!Core::Pattern::ReadBytes(g_keyBase + g_offset, fresh, sizeof(fresh))
         || std::memcmp(fresh, g_key, sizeof(fresh)) == 0
         || !KeyPlausible(fresh))
         return;
@@ -471,10 +470,12 @@ void RefreshLocked(const std::uint8_t* iv, const std::uint8_t* cipher, bool inco
     }
     else
     {
-        std::uint8_t ready = 0;
-        if (!Core::Pattern::ReadBytes(g_keyBase + kReadyOffset, &ready, sizeof(ready))
-            || ready != kReadyValue)
+        std::uint32_t matched = 0;
+        if (!OutgoingMatches(fresh, iv, cipher, matched))
             return;
+        nonce = matched;
+        g_nonceKnown = true;
+        g_nonceHit = matched;
     }
 
     std::memcpy(g_key, fresh, sizeof(g_key));
@@ -504,7 +505,7 @@ Calibration OfferLocked(const std::uint8_t* frame, std::size_t size, bool incomi
 
     if (g_locked)
     {
-        RefreshLocked(iv, cipher, incoming);
+        RefreshLocked(iv, cipher, incoming, nonce);
         return Calibration::Locked;
     }
 
@@ -541,8 +542,8 @@ Calibration OfferLocked(const std::uint8_t* frame, std::size_t size, bool incomi
         ScanKeyField(iv, cipher);
         if (g_candidates.empty())
         {
-            Core::Console::Log("[session] calibration scan %u: key field 0x%zX did not decrypt,"
-                               " falling back to the full object scan",
+            Core::Console::Log("[session] calibration scan %u: preferred key field 0x%zX did not"
+                               " decrypt, falling back to the full object scan",
                                g_scans, kKeyOffset);
             ScanInline(iv, cipher);
             if (g_candidates.empty())
@@ -603,52 +604,48 @@ bool ResolveGlobal()
     static unsigned attempts = 0;
     ++attempts;
 
+    const HMODULE image = GetModuleHandleA("aggmain.asi");
+    if (image == nullptr)
+    {
+        if (attempts % 20 == 1)
+            Core::Console::Log("[session] aggmain.asi is not loaded yet");
+        LeaveCriticalSection(&g_lock);
+        return false;
+    }
+
     Core::Pattern::Region text{};
-    if (!Core::Pattern::FindSection("aggmain.asi", ".text", text))
+    Core::Pattern::Region data{};
+    if (!Core::Pattern::FindSection("aggmain.asi", ".text", text)
+        || !Core::Pattern::FindSection("aggmain.asi", ".data", data))
     {
         if (attempts % 20 == 1)
-            Core::Console::Log("[session] aggmain.asi is loaded, but its .text section is not readable yet");
+            Core::Console::Log("[session] aggmain.asi is loaded, but .text / .data is not readable yet");
         LeaveCriticalSection(&g_lock);
         return false;
     }
 
-    std::vector<std::uintptr_t> matches = Core::Pattern::FindAll(text, kGetterPattern);
-    if (matches.empty())
+    Candidates::Report report;
+    const std::size_t found = Candidates::Collect(
+        reinterpret_cast<std::uintptr_t>(image), text.base, text.size, data.base, data.size,
+        Core::Pattern::ReadBytes, g_objects, report);
+    if (found == 0)
     {
         if (attempts % 20 == 1)
-            Core::Console::Log("[session] packet_encryption getter pattern: no matches in .text yet");
+            Core::Console::Log("[session] no candidate object yet (stub hits %u, shaped %u)",
+                               static_cast<unsigned>(report.stubHits),
+                               static_cast<unsigned>(report.shaped));
         LeaveCriticalSection(&g_lock);
         return false;
     }
 
-    for (const std::uintptr_t match : matches)
-    {
-        std::uint32_t guard = 0;
-        std::uint32_t object = 0;
-        if (!Core::Pattern::ReadBytes(match + kGuardOperand, &guard, sizeof(guard))
-            || !Core::Pattern::ReadBytes(match + kObjectOperand, &object, sizeof(object)))
-            continue;
-        if (guard == 0 || object == 0)
-            continue;
-
-        bool seen = false;
-        for (const CandidateObject& known : g_objects)
-            seen = seen || known.object == object;
-        if (!seen)
-            g_objects.push_back({object, guard});
-    }
-
-    const bool ok = !g_objects.empty();
-    if (ok)
-    {
-        const std::string shaped = ShapedSummary();
-        Core::Console::Log("[session] %u magic static candidate object(s) located"
-                           " (first at %08X), class shaped: %s",
-                           static_cast<unsigned>(g_objects.size()),
-                           static_cast<unsigned>(g_objects.front().object), shaped.c_str());
-    }
+    const std::string shaped = ShapedSummary();
+    Core::Console::Log("[session] %u candidate object(s) located via %s"
+                       " (stub hits %u), first at %08X, class shaped: %s",
+                       static_cast<unsigned>(g_objects.size()), report.source,
+                       static_cast<unsigned>(report.stubHits),
+                       static_cast<unsigned>(g_objects.front().object), shaped.c_str());
     LeaveCriticalSection(&g_lock);
-    return ok;
+    return true;
 }
 
 bool Constructed()
@@ -713,6 +710,7 @@ void Invalidate()
     {
         g_locked = false;
         g_keyBase = 0;
+        g_object = 0;
         g_candidates.clear();
         // The counter position of the last calibration is not trustworthy
         // after a failure streak; the next outgoing frame sweeps wide again.
@@ -795,15 +793,16 @@ long long RekeyTickAge()
     InitLock();
     EnterCriticalSection(&g_lock);
     const std::uintptr_t base = g_keyBase;
+    const std::uintptr_t object = g_object;
     const std::size_t offset = g_offset;
     LeaveCriticalSection(&g_lock);
-    // The stamp is only meaningful when the lock came from the fixed key field
-    // of the object; a fallback candidate may sit in a pointee buffer.
-    if (base == 0 || offset != kKeyOffset)
+    // The stamp is only meaningful when the lock came from an inline field of
+    // the object; a fallback candidate may sit in a pointee buffer.
+    if (base == 0 || base != object)
         return -1;
 
     std::uint32_t stamp = 0;
-    if (!Core::Pattern::ReadBytes(base + kTickOffset, &stamp, sizeof(stamp)))
+    if (!Core::Pattern::ReadBytes(base + offset + kTickDelta, &stamp, sizeof(stamp)))
         return -1;
     return static_cast<long long>(static_cast<std::uint32_t>(GetTickCount()) - stamp);
 }
@@ -857,7 +856,7 @@ std::string ShapedSummary()
         char part[96];
         std::snprintf(part, sizeof(part), "%s%08X(ready=%u key=%s)",
                       out.empty() ? "" : " ", static_cast<unsigned>(entry.object),
-                      static_cast<unsigned>(head[0x106 - 0xF6]), hex);
+                      static_cast<unsigned>(head[kReadyDelta]), hex);
         out += part;
     }
     LeaveCriticalSection(&g_lock);

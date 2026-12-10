@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -2042,6 +2043,46 @@ bool Rewrite(std::vector<std::uint8_t>& payload)
     ++g_replacements;
     Core::Console::Log("[spoof] identity packet 0x%02X replaced from %s", type,
                        regenerate ? "a freshly generated store" : g_path.c_str());
+    return true;
+}
+
+bool RewriteDf19Token(std::vector<std::uint8_t>& token)
+{
+    const std::lock_guard<std::mutex> hold(g_lock);
+    if (!g_initialized || token.size() != 50 || token[48] != 0x5B || token[49] > 0x10)
+        return false;
+
+    const auto isHex = [](std::uint8_t value)
+    {
+        return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'f')
+            || (value >= 'A' && value <= 'F');
+    };
+    if (!std::all_of(token.begin() + 8, token.begin() + 48, isHex))
+        return false;
+
+    // The greeting must carry the hash that 0x04 will send, not a fresh one:
+    // the server compares the two, so the derivation is shared.
+    const std::string hwid = HwidFromStoreLocked();
+    if (hwid.size() != 40)
+    {
+        Core::Console::Log("[spoof] greeting token skipped: hardware id is not ready");
+        return false;
+    }
+    if (std::equal(hwid.begin(), hwid.end(), token.begin() + 8))
+        return false;
+
+    const std::string before(reinterpret_cast<const char*>(token.data()), token.size());
+    Core::Console::Log("[SEND ORIGINAL] greeting token, 50 bytes, hardware id at offset 8");
+    Core::Console::Log("[SEND ORIGINAL]    hex   : %s", HexOf(before).c_str());
+    Core::Console::Log("[SEND ORIGINAL]    ascii : %s", AsciiOf(before).c_str());
+
+    std::memcpy(token.data() + 8, hwid.data(), hwid.size());
+
+    const std::string after(reinterpret_cast<const char*>(token.data()), token.size());
+    Core::Console::Log("[SEND REPLACEMENT] greeting token, 50 bytes, hardware id replaced");
+    Core::Console::Log("[SEND REPLACEMENT]    hex   : %s", HexOf(after).c_str());
+    Core::Console::Log("[SEND REPLACEMENT]    ascii : %s", AsciiOf(after).c_str());
+    ++g_replacements;
     return true;
 }
 

@@ -96,6 +96,11 @@ const InnerKey& InnerDf4E()
     return g_inner4E;
 }
 
+const InnerKey& InnerDf19()
+{
+    return g_inner19;
+}
+
 void SetInnerDf19(const std::uint8_t key[16], const std::uint8_t iv[16])
 {
     std::memcpy(g_inner19.key, key, 16);
