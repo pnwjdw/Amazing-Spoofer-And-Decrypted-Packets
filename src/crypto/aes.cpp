@@ -91,7 +91,7 @@ void XorWords(std::uint8_t* state, const std::uint32_t* keys, int round)
 
 void ShiftRows(std::uint8_t state[16])
 {
-    // Column major layout: row r rotates left by r columns.
+
     std::uint8_t rotated[16];
     for (int column = 0; column < 4; ++column)
     {
@@ -162,7 +162,7 @@ void InvMixColumns(std::uint8_t state[16])
     {
         return static_cast<std::uint8_t>((x << 1) ^ ((x & 0x80) ? 0x1B : 0x00));
     };
-    // GF(2^8) multiples of the inverse MixColumns matrix: 9, 11, 13, 14.
+
     const auto mul9 = [dbl](std::uint8_t x) { return static_cast<std::uint8_t>(dbl(dbl(dbl(x))) ^ x); };
     const auto mul11 = [dbl](std::uint8_t x) { return static_cast<std::uint8_t>(dbl(dbl(dbl(x))) ^ dbl(x) ^ x); };
     const auto mul13 = [dbl](std::uint8_t x) { return static_cast<std::uint8_t>(dbl(dbl(dbl(x))) ^ dbl(dbl(x)) ^ x); };

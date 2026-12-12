@@ -15,13 +15,12 @@ InnerKey MakeKey(const char* asciiKey, const std::uint8_t hexIv[16])
     return result;
 }
 
-// 2736d5dc56fa6be893a9d90dab3c30e9
 constexpr std::uint8_t kInnerDf4EIv[16] = {
-    0x27, 0x36, 0xd5, 0xdc, 0x56, 0xfa, 0x6b, 0xe8,
-    0x93, 0xa9, 0xd9, 0x0d, 0xab, 0x3c, 0x30, 0xe9,
+    0x5e, 0x7e, 0xac, 0x4a, 0xe7, 0x67, 0x61, 0x5a,
+    0xc8, 0xf5, 0xfc, 0x67, 0x28, 0xd4, 0x3c, 0xaf,
 };
 
-InnerKey g_inner4E = MakeKey("jMH1TZjkAzsQzr7N", kInnerDf4EIv);
+InnerKey g_inner4E = MakeKey("66wh8CteeNEokPL0", kInnerDf4EIv);
 
 InnerKey g_inner19 = {};
 bool g_has19 = false;
@@ -131,10 +130,7 @@ DecodedInner DecodeEnvelope(const std::uint8_t* envelope, std::size_t size)
 
     if (subtype == 0x4E && size >= 10)
     {
-        // PKCS#7 appends 1..16 bytes: a plaintext that already fills its last
-        // block takes a whole extra block, and exactly this happens to device
-        // lists. The guard therefore allows 16 and the decrypted length has to
-        // match the declared one exactly.
+
         const std::uint32_t plainLength = ReadLe32(envelope + 2);
         const std::uint32_t cipherLength = ReadLe32(envelope + 6);
         const std::uint32_t padLength = cipherLength >= plainLength
@@ -151,8 +147,6 @@ DecodedInner DecodeEnvelope(const std::uint8_t* envelope, std::size_t size)
         }
     }
 
-    // The greeting header is two bytes, DF 19, and the cipher follows at once.
-    // A 50 byte token pads to 64, so the whole record is 66 bytes on the wire.
     if (subtype == 0x19 && HasInnerDf19() && size >= 2 && (size - 2) % 16 == 0)
     {
         if (TryDecrypt(g_inner19, envelope + 2, size - 2, result.payload))
@@ -203,8 +197,6 @@ CefMessage ParseCef(const std::uint8_t* data, std::size_t size)
     result.name.assign(reinterpret_cast<const char*>(data + pos), nameLength);
     pos += nameLength;
 
-    // The two bytes here are either a length prefix or already the first
-    // msgpack bytes. A truncated body must not fall through to the third case.
     const std::size_t start = pos;
     const std::size_t declared = std::size_t(data[pos]) | std::size_t(data[pos + 1]) << 8;
     pos += 2;
@@ -212,8 +204,7 @@ CefMessage ParseCef(const std::uint8_t* data, std::size_t size)
 
     if (declared == size - nameLength)
     {
-        // Live client form: the count covers the header and the payload, but
-        // not the name, which sits in the middle.
+
         result.form = PayloadForm::HeaderLength;
         result.payloadSize = rest;
     }
@@ -225,7 +216,7 @@ CefMessage ParseCef(const std::uint8_t* data, std::size_t size)
     else if ((data[start] >= 0x80 && data[start] <= 0x9F)
              || (data[start] >= 0xDC && data[start] <= 0xDF))
     {
-        // No length prefix at all; the two bytes belong to the msgpack body.
+
         result.form = PayloadForm::None;
         result.payload = data + start;
         result.payloadSize = rest + 2;

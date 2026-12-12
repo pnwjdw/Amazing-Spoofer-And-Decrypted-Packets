@@ -25,9 +25,7 @@
 
 namespace Net {
 namespace {
-// azmp.dll layout (verified against the 0.3.7-R3-1 image). The vtable
-// entries of the live client point at incremental-link thunks, so every
-// comparison happens after the thunk chain is resolved to the real body.
+
 constexpr std::uintptr_t kSampInfoOffset = 0x26E8DC;
 constexpr std::uintptr_t kInterfaceOffset = 0x2C;
 constexpr std::uintptr_t kAttachPluginRva = 0x3A5E0;
@@ -35,10 +33,6 @@ constexpr std::uintptr_t kReceiveRva = 0x34530;
 constexpr std::size_t kAttachPluginSlot = 32;
 constexpr std::size_t kReceiveSlot = 8;
 
-// Function body fingerprints, used as a fallback when the vtable layout of
-// another azmp build differs. AttachPlugin: thiscall, one argument, adds the
-// plugin to the member list and immediately calls plugin->OnAttach(this).
-// Receive: the classic SEH prologue of the RakNet packet pump.
 constexpr char kAttachPluginPattern[] =
     "53 56 8B 74 24 0C 57 8B FC 8D 9F ?? ?? ?? ??";
 constexpr char kReceivePattern[] =
@@ -47,8 +41,6 @@ constexpr char kReceivePattern[] =
 constexpr std::size_t kWireHexLimit = 96;
 constexpr std::size_t kPlainHexLimit = 256;
 
-// InternalPacket field offsets of the azmp build (packed layout, see the
-// callback) and the largest length still treated as a real packet.
 constexpr std::size_t kMessageOffset = 0x00;
 constexpr std::size_t kSplitIndexOffset = 0x13;
 constexpr std::size_t kSplitCountOffset = 0x17;
@@ -56,9 +48,6 @@ constexpr std::size_t kBitsOffset = 0x2B;
 constexpr std::size_t kDataOffset = 0x2F;
 constexpr std::uint32_t kMaxBits = 70000 * 8;
 
-// Outgoing messages above the MTU arrive as several internal packets sharing
-// one messageNumber; they are glued back together before parsing so a long
-// frame is not cut at the fragment boundary.
 struct PendingSplit
 {
     unsigned count = 0;
@@ -106,9 +95,6 @@ std::string ToAscii(const std::uint8_t* data, std::size_t size, std::size_t limi
     return out;
 }
 
-// RakNet control packets that a plugin can observe on the receive path.
-// Naming them turns a console full of "packets but no frames" into a readable
-// connection state instead of a silent unknown.
 const char* RakNetName(unsigned id)
 {
     switch (id)
@@ -137,11 +123,6 @@ const char* RakNetName(unsigned id)
     }
 }
 
-// 0xDF is also azmp's own id space outside the DF 63 framing, and the second
-// byte names the kind: 0x28 is an entity update whose third byte says whether
-// it carries a chat line (0x02, CP1251 text and colour tags) or a position
-// sync, 0x0B the greeting that precedes the hello, 0x50 a world status tick,
-// 0x67 a short keepalive.
 const char* AzmpName(unsigned id, unsigned subtype, unsigned sub)
 {
     if (id != 0xDF)
@@ -157,9 +138,6 @@ const char* AzmpName(unsigned id, unsigned subtype, unsigned sub)
     }
 }
 
-// Non frame packets are summarized instead of dumped: the first three of a
-// type with a short hex head, then every 40th, so a connect loop or a ping
-// flood stays visible without drowning the real frames.
 void NoteOtherPacket(const std::uint8_t* data, std::size_t size)
 {
     static unsigned counts[256] = {};
@@ -177,10 +155,6 @@ void NoteOtherPacket(const std::uint8_t* data, std::size_t size)
                        ToHex(data, size, 48).c_str());
 }
 
-// CEF envelopes are parsed in Frame::ParseCef (both the FC 0E / D2 8C player
-// form and the FC 10 sender form); this file only formats the result.
-
-
 class PacketObserver final : public PluginInterface
 {
 public:
@@ -196,11 +170,6 @@ public:
         return RR_CONTINUE_PROCESSING;
     }
 
-    // azmp compiles RakNet with the packed InternalPacket layout: the dump
-    // builds packets with dataBitLength at +0x2B (both halves of the 64-bit
-    // nextActionTime at +0x23 are OR-ed to test idleness) and the data pointer
-    // at +0x2F, which the send loop frees after the callbacks. The public
-    // header is default aligned, so both fields are read by offset here.
     void OnInternalPacket(InternalPacket* internalPacket, unsigned, PlayerID,
                           RakNetTime, bool isSend) override
     {
@@ -248,11 +217,6 @@ public:
         LogOutgoing(data, size);
     }
 
-    // Socket boundary hook. In this azmp build it is not called from the
-    // RakClient pump (a live run produced zero calls while sends were
-    // happening), so the frame itself is taken from OnInternalPacket. Kept as
-    // a fallback for builds that do raise it, where it would give the exact
-    // datagram boundary.
     void OnDirectSocketSend(const char* data, unsigned bitsUsed, PlayerID) override
     {
         if (data == nullptr)
@@ -348,9 +312,6 @@ private:
                outer.tailSize);
     }
 
-    // Parts of one message are delivered in order and retransmission repeats a
-    // single part, so a slot keeps the parts by index and the frame is parsed
-    // once all of them are present.
     void Reassemble(unsigned message, unsigned index, unsigned count,
                     const std::uint8_t* data, std::size_t size)
     {
@@ -410,8 +371,7 @@ private:
                          size, ToHex(data, size, kWireHexLimit).c_str());
             return;
         }
-        // A fresh calibration just proved this counter cryptographically; the
-        // tracker must continue from it, not from the injection point.
+
         if (!wasLocked)
             sendNonce_ = nonce;
 
@@ -432,18 +392,11 @@ private:
             return;
         }
 
-        // The five fingerprint packets are rewritten here, while the frame is
-        // decrypted and not yet sent. The values keep their length, so the
-        // envelope and the frame keep theirs and the rebuilt cipher fits the
-        // internal packet buffer exactly. Only DF 4E is rebuilt: its static
-        // key is the one used to wrap it again.
         std::vector<std::uint8_t> originalWire;
         if (Spoof::Enabled() && plain.size() >= 7 && plain[4] == Frame::kEnvelopeId
             && plain[5] == 0x19 && Frame::HasInnerDf19())
         {
-            // The greeting token rides under DF 19 with the per profile key and
-            // the same length after the rewrite. The header is only DF 19 and
-            // the padding is rebuilt, every size stays the same.
+
             const std::lock_guard<std::recursive_mutex> hold(g_reportLock);
             const Frame::DecodedInner inner =
                 Frame::DecodeEnvelope(plain.data() + 4, plain.size() - 4);
@@ -521,11 +474,6 @@ private:
             {
                 originalWire.assign(data, data + size);
 
-                // The envelope keeps its header and padding byte count: an
-                // unchanged payload length yields the old cipher size, so the
-                // frame written back has exactly the original length. PKCS#7
-                // always appends 1..16 bytes, so an aligned payload still takes
-                // a whole extra block.
                 const std::size_t envelopeCipher = Crypto::PaddedSize(payload.size());
                 const std::size_t envelopeSize = 10 + envelopeCipher;
                 const std::size_t newPlainSize = 4 + envelopeSize;
@@ -595,11 +543,6 @@ private:
                outer.tailSize);
     }
 
-    // A socket datagram carries the RakNet datagram header before the user
-    // message, so the frame may not start at offset 0. Scan the first bytes
-    // for the DF 63 signature and hand everything after it to the regular
-    // outgoing path. A few frameless datagrams are printed once to show the
-    // real layout in the console.
     void LogOutgoingDatagram(const std::uint8_t* data, std::size_t size)
     {
         if (size >= 2 && data[0] == 0xDF && data[1] == 0x63)
@@ -630,10 +573,6 @@ private:
                          size, ToHex(data, size, kWireHexLimit).c_str());
     }
 
-    // The outgoing AES-256 key is HMAC(sessionKey, nonce); the nonce itself
-    // is a plain counter. The tracker holds the next expected value, so that
-    // one is tried first and then a window forward. If the tracker ever sits
-    // in the wrong place, a first block test sweeps the whole counter range.
     bool FirstBlockMatches(const std::uint8_t key[16], const Frame::Outer& outer,
                            std::uint32_t candidate)
     {
@@ -653,7 +592,7 @@ private:
             plain[i] = static_cast<std::uint8_t>(block[i] ^ outer.iv[i]);
         if (Frame::ReadLe32(plain) != candidate)
             return false;
-        // An envelope id, or a heartbeat that ends right after the counter.
+
         return plain[4] == Frame::kEnvelopeId || plain[4] == Frame::kCefId
             || plain[4] == Frame::kServerCefId || (plain[4] >= 1 && plain[4] <= 16);
     }
@@ -715,9 +654,7 @@ private:
                 const std::uint8_t* envelope, std::size_t envelopeSize,
                 std::size_t tailSize)
     {
-        // Receive and send run in different threads of the RakNet pump, so a
-        // packet block is held under one lock: without it the lines of two
-        // packets interleave and a block loses its own envelope.
+
         const std::lock_guard<std::recursive_mutex> hold(g_reportLock);
         Core::Console::Log("================== [%s] packet %u ==================", direction, id);
         Core::Console::Log("  wire     : %zu bytes, tail %zu: %s",
@@ -796,9 +733,9 @@ private:
     std::size_t failures_ = 0;
 };
 
-} // anonymous namespace
+}
 
-} // namespace Net
+}
 
 void PluginInterface::OnDetach(RakPeerInterface*) {}
 void PluginInterface::OnInitialize(RakPeerInterface*) {}
@@ -858,8 +795,6 @@ std::string IncomingSummary()
 
 namespace {
 
-// Resolves an incremental-link thunk chain (jmp rel32, optionally preceded
-// by "sub ecx, imm32", or jmp [abs32]) down to the real function body.
 std::uint32_t ResolveThunk(std::uintptr_t base, std::uint32_t rva)
 {
     for (int hop = 0; hop < 8; ++hop)
@@ -870,7 +805,7 @@ std::uint32_t ResolveThunk(std::uintptr_t base, std::uint32_t rva)
 
         if (head[0] == 0xE9 || (head[0] == 0x81 && head[1] == 0xE9))
         {
-            // "jmp rel32" is 5 bytes; "sub ecx, imm32; jmp rel32" adds 6.
+
             const std::uint32_t next = head[0] == 0xE9 ? rva + 5 : rva + 11;
             std::int32_t rel = 0;
             if (!Core::Pattern::ReadBytes(base + rva + (head[0] == 0xE9 ? 1 : 7),
@@ -889,12 +824,11 @@ std::uint32_t ResolveThunk(std::uintptr_t base, std::uint32_t rva)
             rva = target - static_cast<std::uint32_t>(base);
             continue;
         }
-        return rva; // a real body
+        return rva;
     }
     return 0;
 }
 
-// Reads a vtable slot and returns the resolved body RVA, 0 on failure.
 std::uint32_t SlotBody(std::uintptr_t base, std::uint32_t vtable, std::size_t slot)
 {
     std::uint32_t entry = 0;
@@ -933,10 +867,6 @@ bool AttachObserver()
         && (!Core::Pattern::ReadBytes(client, &vtable, sizeof(vtable)) || vtable == 0))
         reason = "RakClient vtable is not readable yet";
 
-    // The verified layout expects AttachPlugin in slot 32 and Receive in
-    // slot 8, compared as resolved function bodies. On another azmp build
-    // the fallback scans every resolved slot for the body fingerprints and
-    // takes the slots that match.
     std::uint32_t attachRva = 0;
     std::uint32_t receiveRva = 0;
     if (reason == nullptr)
@@ -983,8 +913,6 @@ bool AttachObserver()
         return false;
     }
 
-    // The virtual call goes through vtable slot 32 of the live object; the
-    // slot is the one verified above (thunk chains resolve to AttachPlugin).
     reinterpret_cast<RakClientInterface*>(client)->AttachPlugin(&g_observer);
 
     Core::Console::Log("[observer] RakClient at %08X (sampInfo %08X), plugin registered",

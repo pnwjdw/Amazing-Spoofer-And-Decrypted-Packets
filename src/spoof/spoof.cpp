@@ -17,24 +17,22 @@
 namespace Net::Spoof {
 namespace {
 
-// Bumped whenever the meaning of a stored value changes, so an old file is
-// rejected and regenerated instead of being loaded with stale semantics.
 constexpr unsigned kSchema = 5;
 
 enum class Kind
 {
-    Guid,      // DD216FBB-9F6F-C1EC-7571-30C599B62855
-    CpuId,     // BFEBFBFF00090675
-    Pci,       // PCI\VEN_10DE&DEV_2489&...\4&2E6F6D9A&0&00083
-    Hid,       // HID\VID_04D9&PID_D008&MI_01&COL01\7&38F6AD5A&0&0000
-    Display,   // DISPLAY\XMI27B7\5&31f48e9c&0&UID4352_0
-    Serial,    // 90DE809580A3
-    Hash,      // 64/40/32 hex, casing follows the real value
-    Recording, // {0.0.1.00000000}.{210f319f-6016-4e77-b7d3-c53cf95d9de5}
-    CpuName,   // 12th Gen Intel(R) Core(TM) i5-12400F
-    GpuName,   // NVIDIA GeForce RTX 3060 Ti
-    OsName,    // Windows 11
-    Short,     // the two filler fields of type 0x0D
+    Guid,
+    CpuId,
+    Pci,
+    Hid,
+    Display,
+    Serial,
+    Hash,
+    Recording,
+    CpuName,
+    GpuName,
+    OsName,
+    Short,
 };
 
 struct Layout
@@ -43,7 +41,7 @@ struct Layout
     unsigned flags;
     Kind kind[5];
     const char* label[5];
-    bool upper[5]; // casing of the live hash at this position, for the initial file
+    bool upper[5];
 };
 
 const Layout* LayoutOf(unsigned type)
@@ -73,8 +71,6 @@ const Layout* LayoutOf(unsigned type)
     return nullptr;
 }
 
-// Lengths of the reference machine, used to build the file before the first
-// packet arrives. A real packet with other lengths regenerates them.
 struct Defaults
 {
     unsigned type;
@@ -94,7 +90,7 @@ struct Spec
 {
     std::vector<std::size_t> lengths;
     std::vector<std::string> values;
-    bool confirmed = false; // the values were checked against a live packet
+    bool confirmed = false;
 };
 
 struct Seen
@@ -126,9 +122,6 @@ unsigned g_replacements = 0;
 unsigned g_regenerations = 0;
 std::uint64_t g_random = 0;
 
-// The hardware id in 0x04 is not free: the client sends
-// SHA1(uuid + processorId + pnpDevice) over the three 0x00 values and the
-// server recomputes it, banning the session when the hash does not match.
 constexpr unsigned kHwidSource = 0x00;
 constexpr unsigned kHwidPacket = 0x04;
 constexpr std::size_t kHwidIndex = 3;
@@ -153,9 +146,6 @@ std::string DigestText(const std::string& seed)
     return out;
 }
 
-// Rebuild the hardware id from the current 0x00 triple. Empty while 0x00 has
-// no usable values yet. The client writes the digest in lower case regardless
-// of the casing of the values it hashes, so the case is fixed here too.
 std::string HwidFromStoreLocked()
 {
     const auto source = g_specs.find(kHwidSource);
@@ -165,7 +155,6 @@ std::string HwidFromStoreLocked()
                       + source->second.values[2]);
 }
 
-// Keep the stored 0x04 hash in step whenever the 0x00 triple changes.
 void RefreshHwidLocked()
 {
     const auto target = g_specs.find(kHwidPacket);
@@ -175,10 +164,6 @@ void RefreshHwidLocked()
     if (hwid.size() == target->second.values[kHwidIndex].size())
         target->second.values[kHwidIndex] = hwid;
 }
-
-// ---------------------------------------------------------------------------
-// Random numbers
-// ---------------------------------------------------------------------------
 
 std::uint64_t SplitMix(std::uint64_t& state)
 {
@@ -254,10 +239,6 @@ std::size_t CountChar(const std::string& text, char needle)
         count += c == needle ? 1 : 0;
     return count;
 }
-
-// ---------------------------------------------------------------------------
-// Shape checks
-// ---------------------------------------------------------------------------
 
 bool IsUuid(const std::string& text)
 {
@@ -359,15 +340,11 @@ bool Fits(Kind kind, const std::string& value, std::size_t length)
     return false;
 }
 
-// The two filler fields of 0x0D carry no personal data worth inventing: the
-// live value (usually "empty") is mirrored as is.
 bool Mirrors(Kind kind)
 {
     return kind == Kind::Short;
 }
 
-// A hash has to keep the letter case of the real value, otherwise the pair
-// looks synthetic. Values without letters (digits only) accept anything.
 bool SameCase(const std::string& original, const std::string& value)
 {
     bool upper = false;
@@ -396,9 +373,7 @@ bool Matches(Kind kind, const std::string& original, const std::string& value)
 
     if (kind == Kind::CpuId)
     {
-        // The first 8 hex digits identify the vendor (BFEBFBFF is Intel,
-        // 178BFBFF AMD). A zero half or another vendor would contradict the
-        // CPU model sent in packet 0x09, so the loaded value has to keep it.
+
         if (original.size() < 8 || value.size() < 8)
             return true;
         for (std::size_t i = 0; i < 8; ++i)
@@ -418,7 +393,6 @@ bool Matches(Kind kind, const std::string& original, const std::string& value)
     return true;
 }
 
-// Human readable reason for a failed Matches(), used in the rejection logs.
 const char* MismatchReason(Kind kind)
 {
     if (kind == Kind::Hash)
@@ -427,10 +401,6 @@ const char* MismatchReason(Kind kind)
         return "vendor half changed";
     return "value shape changed";
 }
-
-// ---------------------------------------------------------------------------
-// Generation
-// ---------------------------------------------------------------------------
 
 char HexLike(char templateChar)
 {
@@ -462,9 +432,6 @@ std::string MakeUuid(bool upper)
     return out;
 }
 
-// Replaces `count` hex characters right behind `anchor`. Missing anchor or a
-// non hex character at the value position leaves the string untouched there
-// and reports false, so the caller can fall back to a plain run replacement.
 bool RandomizeAfter(std::string& text, const char* anchor, std::size_t count)
 {
     const std::size_t at = text.find(anchor);
@@ -482,8 +449,6 @@ bool RandomizeAfter(std::string& text, const char* anchor, std::size_t count)
     return true;
 }
 
-// Every hex character of the part behind the last backslash: the instance
-// path of a device id.
 void RandomizeTail(std::string& text)
 {
     const std::size_t slash = text.find_last_of('\\');
@@ -496,9 +461,6 @@ void RandomizeTail(std::string& text)
     }
 }
 
-// Device instance paths end in `<bus>&<8 hex>&0&<number>` (bus instances) or
-// `...&0&0000` (HID). The middle digit is always zero and the last group is
-// decimal, which the per character randomizer alone does not reproduce.
 void RealizeTail(std::string& text)
 {
     std::size_t at = text.find_last_of('\\');
@@ -535,8 +497,6 @@ void RealizeTail(std::string& text)
     }
 }
 
-// The real instance tail is fixed per device class: the client writes
-// `\<bus>&<8 hex>&0&0008` for PCI and `\7&<8 hex>&0&0000` for HID.
 void ForceTail(std::string& text, const char* bus, const char* last)
 {
     const std::size_t slash = text.find_last_of('\\');
@@ -550,8 +510,7 @@ void ForceTail(std::string& text, const char* bus, const char* last)
         tail += HexChar(true);
     tail += "&0&";
     tail += last;
-    // A live field can be a byte longer than the reference shape; keep the
-    // payload length exact instead of letting the field shrink.
+
     if (tail.size() < total)
         tail.append(total - tail.size(), '0');
     else if (tail.size() > total)
@@ -559,9 +518,6 @@ void ForceTail(std::string& text, const char* bus, const char* last)
     text.swap(tail);
 }
 
-// Fallback for an unknown layout: randomizes every run of two or more hex
-// characters that also contains a digit, so words like "PCI", "VEN" or
-// "SUBSYS" survive while values still change.
 void RandomizeRuns(std::string& text)
 {
     std::size_t at = 0;
@@ -685,9 +641,6 @@ const char* const kOsNames[] = {
     "Microsoft Windows 11 Pro 22631",
 };
 
-// Moves the last alphanumeric character to another one of the same class, so a
-// value that still equals the real one becomes different without changing its
-// shape or length.
 void Nudge(std::string& text)
 {
     for (std::size_t i = text.size(); i-- > 0;)
@@ -735,7 +688,6 @@ std::string FitName(const char* const* list, std::size_t count, std::size_t leng
     else if (text.size() < length)
         text.append(length - text.size(), ' ');
 
-    // The only candidate at this length may be the real one: move it.
     if (text == original && !text.empty())
         Nudge(text);
     return text;
@@ -835,9 +787,7 @@ std::string Generate(Kind kind, std::size_t length, const std::string& original,
 
     case Kind::CpuId:
     {
-        // Keep the vendor signature: the leaf half identifies the vendor, so an
-        // Intel value stays Intel and only the model/stepping half changes. A
-        // missing or all zero half gets one of the real signatures instead.
+
         std::string out;
         bool vendor = text.size() >= 8;
         bool zero = vendor;
@@ -849,8 +799,7 @@ std::string Generate(Kind kind, std::size_t length, const std::string& original,
         if (vendor && !zero)
             out = text.substr(0, 8);
         else
-            // No live sample yet: Intel is by far the most common vendor, so
-            // start there and let the first real packet correct an AMD host.
+
             out = "BFEBFBFF";
         for (char& c : out)
         {
@@ -870,14 +819,12 @@ std::string Generate(Kind kind, std::size_t length, const std::string& original,
         return text;
 
     case Kind::Short:
-        // Mirror the live field (normally "empty"); only fall back to the
-        // template when the prelude could not keep the length.
+
         return text;
 
     case Kind::Hash:
     {
-        // A hash carries one casing style (upper or lower); keep it. Mixed or
-        // digit-only values fall back to a per character / random choice.
+
         bool upper = false;
         bool lower = false;
         for (const char c : text)
@@ -894,8 +841,7 @@ std::string Generate(Kind kind, std::size_t length, const std::string& original,
             else if (upper && lower)
                 text[i] = HexLike(text[i]);
             else
-                // Digit-only template with no live sample: use the casing the
-                // client uses at this position.
+
                 text[i] = HexChar(upperHint);
         }
         return text;
@@ -932,8 +878,7 @@ std::string Generate(Kind kind, std::size_t length, const std::string& original,
             text = TemplateOf(kind, length);
         RandomizeAfter(text, "VID_", 4);
         RandomizeAfter(text, "PID_", 4);
-        // MI_ is an interface number (00..1F) and COL a collection number
-        // (01..FF); both are two hex digits that practically start with 0.
+
         auto fixNumber = [&text](const char* anchor, bool leadingZero)
         {
             const std::size_t at = text.find(anchor);
@@ -958,9 +903,7 @@ std::string Generate(Kind kind, std::size_t length, const std::string& original,
 
     case Kind::Display:
     {
-        // DISPLAY\<3 letter vendor><4 hex>\5&<8 hex>&0&UID<digits>_0. The
-        // vendor block is upper case, the instance path lower case, and the
-        // trailing "_0" stays as is.
+
         if (text.size() > 12 && text.compare(0, 8, "DISPLAY\\") == 0)
         {
             for (std::size_t i = 8; i < 11 && i < text.size(); ++i)
@@ -1003,8 +946,7 @@ std::string Generate(Kind kind, std::size_t length, const std::string& original,
 std::string ValueFor(Kind kind, std::size_t length, const std::string& original, Seen& seen,
                      bool upperHint = false)
 {
-    // A mirrored field is allowed to equal the real value and its sibling, so
-    // those two checks are skipped for it.
+
     const bool mirrors = Mirrors(kind);
     std::string text;
     for (int attempt = 0; attempt < 64; ++attempt)
@@ -1022,7 +964,7 @@ std::string ValueFor(Kind kind, std::size_t length, const std::string& original,
     }
     if (text.size() != length || !Fits(kind, text, length))
     {
-        // Last resort: keep the shape and force a difference.
+
         text = original.empty() || original.size() != length ? TemplateOf(kind, length) : original;
         for (std::size_t i = 0; i < text.size(); ++i)
         {
@@ -1037,10 +979,6 @@ std::string ValueFor(Kind kind, std::size_t length, const std::string& original,
     }
     return text;
 }
-
-// ---------------------------------------------------------------------------
-// JSON store
-// ---------------------------------------------------------------------------
 
 std::string JsonEscape(const std::string& text)
 {
@@ -1284,7 +1222,6 @@ void RegenerateLocked(unsigned type, const std::vector<std::size_t>& lengths,
     target.values = values;
     target.confirmed = confirmed;
 
-    // A fresh 0x00 triple invalidates the stored 0x04 hash.
     if (type == kHwidSource)
         RefreshHwidLocked();
 }
@@ -1590,8 +1527,7 @@ bool LoadLocked(std::string& error)
                 for (std::size_t i = 0; i < spec.values.size(); ++i)
                 {
                     const std::string& value = spec.values[i];
-                    // The mirrored fields of 0x0D are both "empty" live and in
-                    // the store, so they are allowed to repeat.
+
                     if (!Mirrors(layout->kind[i]) && seen.Has(value))
                     {
                         error = "duplicate value";
@@ -1660,8 +1596,7 @@ bool ParsePayload(const std::vector<std::uint8_t>& payload, const Layout& layout
         error = "not a 01 10 identity body";
         return false;
     }
-    // The count byte only covers the length prefixed fields; the trailing value
-    // of these packets is announced by the flag instead.
+
     const unsigned prefixed = (layout.flags & 1) ? layout.count - 1 : layout.count;
     if (payload[3] != prefixed)
     {
@@ -1701,8 +1636,7 @@ bool ParsePayload(const std::vector<std::uint8_t>& payload, const Layout& layout
             error = "missing trailing value";
             return false;
         }
-        // The last value of these packets carries no length prefix and runs to
-        // the end of the body.
+
         fields.push_back({at, payload.size() - at});
     }
     else if (at != payload.size())
@@ -1778,7 +1712,7 @@ void DumpStore()
     }
 }
 
-} // namespace
+}
 
 bool Init(const std::string& dllDirectory)
 {
@@ -1818,9 +1752,6 @@ bool Init(const std::string& dllDirectory)
     else
         Core::Console::Log("[spoof] store does not exist yet; generating it");
 
-    // The reference lengths of all five types are known from a live client, so
-    // the file is complete before the first packet. A packet with other
-    // lengths regenerates everything on its first occurrence.
     for (const Defaults& item : kDefaults)
     {
         Spec& spec = g_specs[item.type];
@@ -1844,8 +1775,6 @@ std::string Path()
     return g_path;
 }
 
-// Re-reads the store from disk; a broken file leaves the store empty, so the
-// next Rewrite regenerates and rewrites it.
 bool Reload()
 {
     const std::lock_guard<std::mutex> hold(g_lock);
@@ -1914,8 +1843,6 @@ bool Rewrite(std::vector<std::uint8_t>& payload)
     for (const FieldRef& field : fields)
         originals.push_back(Extract(payload, field));
 
-    // The store counts as valid only while every single value still matches the
-    // live packet, differs from the real one and keeps its format.
     std::vector<std::size_t> lengths;
     lengths.reserve(fields.size());
     bool regenerate = false;
@@ -1928,8 +1855,7 @@ bool Rewrite(std::vector<std::uint8_t>& payload)
     }
     else if (!found->second.confirmed)
     {
-        // The type was generated before any live packet existed, so its values
-        // are guesses. Regenerate once now that the real ones are known.
+
         for (const FieldRef& field : fields)
             lengths.push_back(field.length);
         regenerate = true;
@@ -1960,8 +1886,7 @@ bool Rewrite(std::vector<std::uint8_t>& payload)
             }
             if (IsDerivedField(type, i))
             {
-                // The digest is always lower case, so the original casing is
-                // irrelevant; only the derivation itself is checked.
+
                 const std::string expected = HwidFromStoreLocked();
                 if (!expected.empty() && expected != found->second.values[i])
                 {
@@ -2013,8 +1938,6 @@ bool Rewrite(std::vector<std::uint8_t>& payload)
         return false;
     }
 
-    // The 0x00 triple may have been regenerated after 0x04 was stored; always
-    // recompute the hash so what leaves here matches what the server will hash.
     if (IsDerivedField(type, kHwidIndex))
         RefreshHwidLocked();
 
@@ -2049,10 +1972,7 @@ bool Rewrite(std::vector<std::uint8_t>& payload)
 bool RewriteDf19Token(std::vector<std::uint8_t>& token)
 {
     const std::lock_guard<std::mutex> hold(g_lock);
-    // The token ends with two raw marker bytes. The first one moves between
-    // builds (0x5B in the reference capture, 0x5E on the live client of the
-    // 08.12 dump), the second stays small, so a window plus the forty hex
-    // characters in front identify it without pinning one build.
+
     const bool marked = token.size() == 50 && token[48] >= 0x55 && token[48] <= 0x65;
     if (!g_initialized || !marked || token[49] > 0x10)
         return false;
@@ -2065,8 +1985,6 @@ bool RewriteDf19Token(std::vector<std::uint8_t>& token)
     if (!std::all_of(token.begin() + 8, token.begin() + 48, isHex))
         return false;
 
-    // The greeting must carry the hash that 0x04 will send, not a fresh one:
-    // the server compares the two, so the derivation is shared.
     const std::string hwid = HwidFromStoreLocked();
     if (hwid.size() != 40)
     {
@@ -2092,4 +2010,4 @@ bool RewriteDf19Token(std::vector<std::uint8_t>& token)
     return true;
 }
 
-} // namespace Net::Spoof
+}

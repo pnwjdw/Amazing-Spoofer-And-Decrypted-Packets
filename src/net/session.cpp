@@ -16,45 +16,31 @@
 namespace Net::Session {
 namespace {
 
-// The singleton is a static .data object, so its direct fields are covered
-// by the inline window. Buffers reachable through pointer members (the
-// key material may live behind one) get their own, much smaller window.
 constexpr std::size_t kScanRange = 0x2000;
 constexpr std::size_t kHeadRange = 0x200;
 constexpr std::size_t kPointeeRange = 0x600;
 constexpr std::uint32_t kMaxPlausibleSequence = 0x02000000;
 
-// The session key is a plain 16 byte AES-128 key inside the object. Its
-// position is fixed by the class layout: right after the CEF/sigslot state
-// and in front of the "key ready" byte. A rebuild may move it, so the offset
-// is only the preferred probe; the full object scan below finds it wherever
-// it went and the lock remembers the real offset.
 constexpr std::size_t kKeyOffset = 0xF6;
 
-// Distances behind the key that belong to the same layout: the ready byte and
-// the rekey stamp. Both are derived from the offset that actually worked, so
-// they follow the key when a rebuild shifts the class.
 constexpr std::size_t kReadyDelta = 0x10;
 constexpr std::size_t kTickDelta = 0x12;
 constexpr std::uint8_t kReadyValue = 1;
 
 struct Candidate
 {
-    std::uintptr_t base; // buffer the key bytes were found in
+    std::uintptr_t base;
     std::uintptr_t object;
     std::size_t offset;
 };
 
-// Address plus optional init marker. The marker is not a pointer: it is -1
-// while the constructor runs. Zero means "not known", which the shape and
-// data scans cannot provide and which simply skips the live check.
 using CandidateObject = Candidates::Object;
 
-CRITICAL_SECTION g_lock; // guards everything below
+CRITICAL_SECTION g_lock;
 bool g_lockReady = false;
 std::vector<CandidateObject> g_objects;
 std::vector<Candidate> g_candidates;
-std::vector<std::uint8_t> g_lastFrame; // last incoming frame, for retries
+std::vector<std::uint8_t> g_lastFrame;
 bool g_hasLastFrame = false;
 
 std::uint8_t g_key[16] = {};
@@ -66,8 +52,6 @@ unsigned g_scans = 0;
 unsigned g_dumps = 0;
 unsigned g_rotations = 0;
 
-// Observation of the object's own rekey stamp. Without writing anything this
-// tells whether the "25 s since the last operation" check can ever come due.
 std::uint32_t g_stamp = 0;
 bool g_stampKnown = false;
 unsigned g_stampChanges = 0;
@@ -81,10 +65,6 @@ void InitLock()
     }
 }
 
-// Reads the init guard of one candidate object. The guard holds -1 while
-// the constructor runs; anything else (including the epoch values of the
-// thread safe init machinery) means the object may hold real data. 0 means
-// unreadable.
 std::uint32_t GuardValue(std::uintptr_t guard)
 {
     std::uint32_t value = 0;
@@ -103,9 +83,6 @@ bool ClassShaped(const CandidateObject& entry)
     return Candidates::Shaped(entry.object, Core::Pattern::ReadBytes);
 }
 
-// A generated AES-128 key never repeats a byte often. Requiring a decent
-// number of distinct values keeps the probe away from zero fills, pointer
-// dwords and ASCII text that happen to decrypt one block by chance.
 constexpr unsigned kMinDistinctKeyBytes = 10;
 
 bool KeyPlausible(const std::uint8_t key[16])
@@ -130,9 +107,6 @@ bool KeyReady(const CandidateObject& entry, std::size_t keyOffset = kKeyOffset)
         && ready == kReadyValue;
 }
 
-// Decrypts the first cipher block with a key candidate and checks the
-// plaintext shape: a small little endian sequence followed by an envelope
-// byte of 0xDF (DF envelope), 0xFC (client CEF) or 0xD2 (server CEF).
 bool KeyMatches(const std::uint8_t key[16], const std::uint8_t* iv,
                 const std::uint8_t* cipher)
 {
@@ -159,13 +133,6 @@ bool WindowMatches(std::uintptr_t base, std::size_t offset,
         && KeyMatches(key, iv, cipher);
 }
 
-// The outgoing frame proves a key the same way, only through the derived
-// AES-256: HMAC-SHA256(key, nonce) and a first block that must carry that
-// nonce and an envelope id. The nonce is a per session counter, so a frame is
-// swept over the whole 16 bit range until one matches; the logger can be
-// injected at any point of a session and its first frames can arrive before
-// the key is written. After a match only a window around that counter is
-// walked, which keeps the send path cheap.
 constexpr std::uint32_t kFullNonceSweep = 0x10000;
 constexpr std::uint32_t kNonceWindow = 256;
 bool g_nonceKnown = false;
@@ -190,14 +157,11 @@ bool OutgoingMatchesAt(const std::uint8_t key[16], const std::uint8_t* iv,
 
     const std::uint32_t back = std::uint32_t(plain[0]) | std::uint32_t(plain[1]) << 8
                              | std::uint32_t(plain[2]) << 16 | std::uint32_t(plain[3]) << 24;
-    // An envelope id, or a heartbeat whose payload is only the 4 byte counter
-    // and therefore padded right there.
+
     const std::uint8_t id = plain[4];
     return back == nonce && (id == 0xDF || id == 0xFC || id == 0xD2 || (id >= 1 && id <= 16));
 }
 
-// Finds the counter of a frame, narrow around the last proven one or wide
-// while none is known. Returns false when the key does not fit the frame.
 bool OutgoingMatches(const std::uint8_t key[16], const std::uint8_t* iv,
                      const std::uint8_t* cipher, std::uint32_t& nonce)
 {
@@ -216,10 +180,6 @@ bool OutgoingMatches(const std::uint8_t key[16], const std::uint8_t* iv,
     return false;
 }
 
-// Calibration from an outgoing frame: every object with a key-shaped field is
-// tried against the frame. This is what lets the logger lock in a session
-// where the client only sends and the server stays quiet. The class shape is
-// not required here, so a rebuild that moves the members cannot starve it.
 void ScanOutgoing(const std::uint8_t* iv, const std::uint8_t* cipher,
                   std::uint32_t& matched)
 {
@@ -236,11 +196,6 @@ void ScanOutgoing(const std::uint8_t* iv, const std::uint8_t* cipher,
     }
 }
 
-// Primary probe: the preferred key field of every object. Normally exactly
-// one object is the live singleton, so this locks on the first frame without
-// touching the rest of the layout. Byte distribution rejects impostors before
-// a single AES block is computed; the shape and ready byte only rank, they no
-// longer gate, because both move when the class layout grows.
 void ScanKeyField(const std::uint8_t* iv, const std::uint8_t* cipher)
 {
     for (const CandidateObject& entry : g_objects)
@@ -256,11 +211,6 @@ void ScanKeyField(const std::uint8_t* iv, const std::uint8_t* cipher)
     }
 }
 
-// The object itself is a plain static, so every 16 byte window up to
-// kScanRange is a candidate. This covers an inline key at whatever depth a
-// rebuild moved it to. To keep a fallback cheap on images where the class
-// fingerprint is common, an object is only walked when some 16 byte block in
-// its head already looks like a key; class shaped objects go first.
 bool HasKeyBlock(const CandidateObject& entry)
 {
     std::uint8_t head[0x200];
@@ -304,9 +254,6 @@ void ScanInline(const std::uint8_t* iv, const std::uint8_t* cipher)
     }
 }
 
-// Pointer members of the object are followed when the inline pass found
-// nothing: the key material may sit in a heap buffer (vector, string, list
-// node). Every readable dword in the object head is treated as a buffer.
 void ScanPointers(const std::uint8_t* iv, const std::uint8_t* cipher)
 {
     std::uint8_t head[kHeadRange];
@@ -343,8 +290,6 @@ void ScanPointers(const std::uint8_t* iv, const std::uint8_t* cipher)
     }
 }
 
-// Last resort: a big integer limb array stores one byte per 32 bit limb.
-// Packs every 16 consecutive limb low bytes and tries them as a key.
 void ScanPackedLimbs(const std::uint8_t* iv, const std::uint8_t* cipher)
 {
     std::uint8_t head[kHeadRange];
@@ -366,8 +311,6 @@ void ScanPackedLimbs(const std::uint8_t* iv, const std::uint8_t* cipher)
     }
 }
 
-// Compact hex head of an object, printed only while the calibration is
-// stuck, so a failing run still shows where the key material sits.
 void DumpHeads()
 {
     if (g_dumps >= 2)
@@ -425,21 +368,12 @@ bool Lock(const Candidate& found, bool incoming, std::uint32_t nonce)
     return true;
 }
 
-// Picks up an in place rotation of the key field, at whatever offset the
-// lock settled on. Incoming frames prove the fresh bytes cryptographically.
-// An outgoing frame is encrypted with a derived AES-256 over a nonce, so a
-// fresh field is accepted only when it decrypts the very frame being handled;
-// the ready byte alone is not trusted, because it may sit somewhere else
-// after a rebuild.
 void RefreshLocked(const std::uint8_t* iv, const std::uint8_t* cipher, bool incoming,
                    std::uint32_t& nonce)
 {
     if (g_keyBase == 0 || g_keyBase != g_object)
         return;
 
-    // Frames are exactly the moments the stamp can be compared, so note every
-    // change here. The value speaks only for the locked field, same as
-    // RekeyTickAge.
     std::uint32_t stamp = 0;
     if (Core::Pattern::ReadBytes(g_keyBase + g_offset + kTickDelta, &stamp, sizeof(stamp)))
     {
@@ -459,9 +393,7 @@ void RefreshLocked(const std::uint8_t* iv, const std::uint8_t* cipher, bool inco
     {
         if (!KeyMatches(fresh, iv, cipher))
         {
-            // The rekey path writes the field before the new key is live (and
-            // the ready byte may already read 1), so a changed field without a
-            // proof is a normal intermediate state, not an error.
+
             static unsigned pending = 0;
             if (pending++ % 20 == 1)
                 Core::Console::Log("[session] key field changed, waiting for a frame that proves it");
@@ -487,11 +419,6 @@ void RefreshLocked(const std::uint8_t* iv, const std::uint8_t* cipher, bool inco
     Core::Console::Log("[session] key rotated (%u), new key %s", g_rotations, hex);
 }
 
-// Runs one calibration step for a frame, holding the lock. An incoming frame
-// probes the fixed key field first and only then the whole object and its
-// buffers; an outgoing frame probes the key field through the derived AES-256
-// over a small nonce window. While locked, the key field is re-read on every
-// frame so a rotation is picked up before a single packet is lost.
 Calibration OfferLocked(const std::uint8_t* frame, std::size_t size, bool incoming,
                         std::uint32_t& nonce)
 {
@@ -536,8 +463,7 @@ Calibration OfferLocked(const std::uint8_t* frame, std::size_t size, bool incomi
 
     if (g_candidates.empty())
     {
-        // Fresh scan. Objects with a running constructor (-1 guard) are
-        // skipped: their fields are half written.
+
         ++g_scans;
         ScanKeyField(iv, cipher);
         if (g_candidates.empty())
@@ -566,8 +492,7 @@ Calibration OfferLocked(const std::uint8_t* frame, std::size_t size, bool incomi
         {
             if (!WindowMatches(candidate.base, candidate.offset, iv, cipher))
                 continue;
-            // A direct field hit must still pass the ready gate and still be
-            // plausible; the key is replaced later, the flag is not.
+
             if (candidate.base == candidate.object && candidate.offset == kKeyOffset)
             {
                 std::uint8_t key[16];
@@ -588,7 +513,7 @@ Calibration OfferLocked(const std::uint8_t* frame, std::size_t size, bool incomi
     return Lock(g_candidates.front(), true, 0) ? Calibration::Locked : Calibration::Pending;
 }
 
-} // namespace
+}
 
 bool ResolveGlobal()
 {
@@ -712,8 +637,7 @@ void Invalidate()
         g_keyBase = 0;
         g_object = 0;
         g_candidates.clear();
-        // The counter position of the last calibration is not trustworthy
-        // after a failure streak; the next outgoing frame sweeps wide again.
+
         g_nonceKnown = false;
         Core::Console::Log("[session] key invalidated, waiting for a new frame to re-calibrate");
     }
@@ -785,9 +709,6 @@ unsigned Rotations()
     return count;
 }
 
-// The rekey stamp age: how long the object's own 25 s expiry check would have
-// been waiting. Read from the locked object only, so the value speaks about the
-// object that actually encrypts. A jump on its own is the rotation proof.
 long long RekeyTickAge()
 {
     InitLock();
@@ -796,8 +717,7 @@ long long RekeyTickAge()
     const std::uintptr_t object = g_object;
     const std::size_t offset = g_offset;
     LeaveCriticalSection(&g_lock);
-    // The stamp is only meaningful when the lock came from an inline field of
-    // the object; a fallback candidate may sit in a pointee buffer.
+
     if (base == 0 || base != object)
         return -1;
 
@@ -830,9 +750,6 @@ std::size_t ShapedCount()
     return count;
 }
 
-// One line per class shaped object with its ready byte and key field, so a
-// run that never receives an encrypted frame still shows the real object and
-// the bytes the logger would use.
 std::string ShapedSummary()
 {
     InitLock();
@@ -863,4 +780,4 @@ std::string ShapedSummary()
     return out.empty() ? "-" : out;
 }
 
-} // namespace Net::Session
+}

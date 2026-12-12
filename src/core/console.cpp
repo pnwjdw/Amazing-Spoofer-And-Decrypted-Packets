@@ -30,8 +30,7 @@ void Open()
     {
         if (AllocConsole())
             SetConsoleTitleA("Amazing RP - encrypted packet logger");
-        // Payload text is printed as UTF-8 (cp1251 is decoded on the way), so
-        // the window has to interpret the bytes that way too.
+
         SetConsoleOutputCP(CP_UTF8);
         SetConsoleCP(CP_UTF8);
         if (freopen("CONOUT$", "w", stdout) != nullptr)
@@ -50,8 +49,6 @@ void Log(const char* format, ...)
     std::snprintf(stamp, sizeof(stamp), "%02u:%02u:%02u.%03u",
                   now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
 
-    // Two passes: once to measure, once to render, so a stack buffer is enough
-    // for every message we produce.
     va_list args;
     va_start(args, format);
     const int body = std::vsnprintf(nullptr, 0, format, args);

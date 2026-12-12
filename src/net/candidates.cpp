@@ -5,14 +5,9 @@
 namespace Net::Candidates {
 namespace {
 
-// "cmp dword ptr [guard], -1" followed by the conditional push. The guard
-// operand is the absolute address right after the opcode.
 constexpr std::uint8_t kStub[] = {0x83, 0x3D, 0, 0, 0, 0, 0xFF, 0x75, 0};
 constexpr std::uint8_t kStubMask[] = {1, 1, 0, 0, 0, 0, 1, 1, 0};
 constexpr std::size_t kStubSize = sizeof(kStub);
-
-// Instructions that load a fixed address are no longer required: the locator
-// accepts every dword of the image and filters by class shape.
 
 bool Hit(const std::uint8_t* at, const std::uint8_t* pattern, const std::uint8_t* mask,
          std::size_t size)
@@ -31,9 +26,6 @@ std::uint32_t ReadLe32(const std::uint8_t* at)
          | std::uint32_t(at[2]) << 16 | std::uint32_t(at[3]) << 24;
 }
 
-// An object always lives in the writable data section and is large enough for
-// the key field and its two trailing bytes. Anything else is dropped before a
-// single read is attempted.
 bool Acceptable(std::uintptr_t object, std::uintptr_t dataBase, std::size_t dataSize)
 {
     constexpr std::size_t kNeed = 0x200;
@@ -59,7 +51,7 @@ void Add(std::vector<Object>& objects, std::uintptr_t object, std::uintptr_t gua
     objects.push_back({object, guard});
 }
 
-} // namespace
+}
 
 bool Shaped(std::uintptr_t object, Reader read)
 {
@@ -86,9 +78,6 @@ std::size_t Collect(std::uintptr_t imageBase, std::uintptr_t textBase, std::size
 
     bool shapedFound = false;
 
-    // Pass 1: the lazy init stub itself. The object operand sits within a few
-    // instructions after the guard compare; 64 bytes covers the push/call of
-    // the guard and the register setup of any normal optimisation level.
     for (std::size_t at = 0; at + kStubSize < textSize; ++at)
     {
         if (!Hit(text.data() + at, kStub, kStubMask, kStubSize))
@@ -106,8 +95,7 @@ std::size_t Collect(std::uintptr_t imageBase, std::uintptr_t textBase, std::size
             const std::uintptr_t object = ReadLe32(text.data() + probe);
             if (!Acceptable(object, dataBase, dataSize))
                 continue;
-            // A misaligned reading may hit the data range by chance, so a
-            // class shaped target wins over the first acceptable one.
+
             if (Shaped(object, read))
             {
                 Add(out, object, guard);
@@ -122,9 +110,6 @@ std::size_t Collect(std::uintptr_t imageBase, std::uintptr_t textBase, std::size
             Add(out, fallback, guard);
     }
 
-    // Pass 2: every 32 bit immediate / stored pointer in .text, accepted only
-    // when the target is class shaped. No opcode is required, so a getter that
-    // reaches the object through an unusual instruction still counts.
     for (std::size_t at = 0; at + 5 <= textSize; ++at)
     {
         const std::uintptr_t object = ReadLe32(text.data() + at);
@@ -137,10 +122,6 @@ std::size_t Collect(std::uintptr_t imageBase, std::uintptr_t textBase, std::size
         }
     }
 
-    // Pass 3: the class fingerprint in .data alone. Nothing in the code is
-    // needed, so this survives a full rewrite of the getter and constructor.
-    // Only used when the code passes found nothing shaped, to keep the noise
-    // down on healthy images.
     if (!shapedFound)
     {
         std::vector<std::uint8_t> data(dataSize);
@@ -181,4 +162,4 @@ std::size_t Collect(std::uintptr_t imageBase, std::uintptr_t textBase, std::size
     return out.size();
 }
 
-} // namespace Net::Candidates
+}

@@ -13,8 +13,6 @@ struct Nibble
     bool set;
 };
 
-// Consumes exactly one pattern character: a hex digit or a '?' wildcard.
-// A byte is always formed by two consecutive calls in MatchAt.
 Nibble NibbleAt(const char* pattern, std::size_t& cursor)
 {
     while (pattern[cursor] == ' ')
@@ -105,8 +103,7 @@ std::size_t Count(Region region, const char* pattern)
         if (MatchAt(data, region.size, offset, pattern))
         {
             ++matches;
-            // Patterns of this shape cannot overlap themselves; skipping the
-            // matched body keeps dense prologues from double counting.
+
             offset += 8;
         }
     }
@@ -148,7 +145,7 @@ bool ReadBytes(std::uintptr_t address, void* buffer, std::size_t size)
     {
         const void* source = reinterpret_cast<const void*>(address);
         void* destination = buffer;
-        // Length 0 reads are meaningless but harmless; keep the guard uniform.
+
         volatile std::uint8_t probe = *static_cast<const volatile std::uint8_t*>(source);
         (void)probe;
         std::memcpy(destination, source, size);

@@ -11,8 +11,6 @@ constexpr int kMaxDepth = 12;
 constexpr std::size_t kMaxOutput = 2048;
 constexpr std::size_t kMaxString = 160;
 
-// Windows-1251 for 0x80..0xBF. The game ships its UI text in that codepage,
-// so escaping every byte above 0x7F turned whole dialogues into \xNN noise.
 constexpr std::uint16_t kCp1251[0x40] = {
     0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021,
     0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F,
@@ -49,9 +47,6 @@ public:
 
     std::size_t Offset() const { return offset_; }
 
-    // msgpack numbers are big endian, unlike the game's own little endian
-    // envelopes. Reading them the other way round silently turns every wide
-    // integer and float into a plausible looking but wrong value.
     bool U16(std::uint16_t& value)
     {
         const std::uint8_t* raw = nullptr;
@@ -84,9 +79,6 @@ private:
     std::size_t offset_ = 0;
 };
 
-// Bounded text sink. Once the budget is spent, content is dropped but the
-// caller can still force punctuation through, so a cut value keeps balanced
-// brackets and names how much was left out instead of ending in stale keys.
 class Writer
 {
 public:
@@ -187,8 +179,7 @@ void AppendByte(Writer& out, std::uint8_t value)
 
 void AppendString(Writer& out, const char* data, std::size_t size)
 {
-    // Strings are supposed to be UTF-8, the game writes cp1251. Only decode
-    // when the bytes are not valid UTF-8, so genuine UTF-8 passes unchanged.
+
     const bool utf8 = ValidUtf8(reinterpret_cast<const std::uint8_t*>(data), size);
 
     out.Char('"');
@@ -222,8 +213,6 @@ void AppendString(Writer& out, const char* data, std::size_t size)
     out.Char('"');
 }
 
-// Marks the spot where the budget ran out and how many entries were skipped,
-// so a truncated container still reads as data rather than a dangling key.
 void CutTail(Writer& out, bool separated, std::uint32_t remaining)
 {
     char note[40];
@@ -541,7 +530,6 @@ bool Format(const std::uint8_t* data, std::size_t size, std::string& out)
     if (!FormatValue(reader, 0, writer))
         return false;
 
-    // Trailing bytes mean this was not a standalone msgpack value.
     std::uint8_t ignored = 0;
     if (reader.Byte(ignored))
         return false;
